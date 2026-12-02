@@ -79,6 +79,7 @@ fun CameraScreen(
     val prefs = remember { context.getSharedPreferences("cam2vault_prefs", Context.MODE_PRIVATE) }
     var previewEnabled by remember { mutableStateOf(prefs.getBoolean("preview", true)) }
     var previewHidden by remember { mutableStateOf(false) }
+    var brightness by remember { mutableIntStateOf(prefs.getInt("brightness", 0)) }
 
     var diagText by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -113,6 +114,8 @@ fun CameraScreen(
     val armed by armedFlow.collectAsState()
     val errorFlow = remember(service) { service?.startError ?: MutableStateFlow<String?>(null) }
     val lastError by errorFlow.collectAsState()
+    val infoFlow = remember(service) { service?.captureInfo ?: MutableStateFlow<String?>(null) }
+    val captureInfo by infoFlow.collectAsState()
 
     // ON: the volume buttons start / stop recording (even with the screen off) until it is turned OFF
     val toggleArmed: () -> Unit = {
@@ -124,7 +127,7 @@ fun CameraScreen(
         } else {
             previewHidden = false
             val camId = if (selectedConfig.isHighSpeed) slowCameraId else cameraId
-            s.arm(selectedConfig, camId, orientationMode, previewEnabled)
+            s.arm(selectedConfig.copy(brightness = brightness), camId, orientationMode, previewEnabled)
         }
     }
 
@@ -279,6 +282,36 @@ fun CameraScreen(
                 }
             }
 
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color.Black.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                modifier = Modifier.clickable(enabled = !busy && !armed) {
+                    brightness = (brightness + 1) % 3
+                    prefs.edit().putInt("brightness", brightness).apply()
+                }
+            ) {
+                Text(
+                    text = when (brightness) {
+                        1 -> "سطوع الليل: عالي"
+                        2 -> "سطوع الليل: أقصى"
+                        else -> "سطوع الليل: عادي"
+                    },
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+            if (brightness >= 2) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "الأقصى: الصورة بتنوّر أكتر، وفي الضلمة الفريمات ممكن تقل (مش في سلو موشن السرعة العالية)",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 11.sp
+                )
+            }
+
             if (canOverlay && previewEnabled) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -377,6 +410,16 @@ fun CameraScreen(
                     color = Color.White,
                     fontSize = 14.sp,
                     modifier = Modifier.padding(bottom = 20.dp)
+                )
+            }
+
+            val lensInfo = captureInfo
+            if (recordingState.isRecording && lensInfo != null) {
+                Text(
+                    text = "العدسة: $lensInfo",
+                    color = Color(0xFFFDE68A),
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 12.dp)
                 )
             }
 

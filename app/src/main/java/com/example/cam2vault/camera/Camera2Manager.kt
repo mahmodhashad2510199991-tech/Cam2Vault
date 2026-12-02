@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -18,6 +19,8 @@ import android.view.Surface
 import com.example.cam2vault.data.RecordingModes
 import com.example.cam2vault.data.VideoConfig
 import kotlin.coroutines.resume
+import kotlin.math.roundToInt
+import java.util.Locale
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -43,6 +46,36 @@ class Camera2Manager(private val context: Context) {
     /** Called on the main thread if the camera is taken away while recording (another app, error...). */
     @Volatile
     var onCameraLost: (() -> Unit)? = null
+
+    /** Live "what the lens is really doing" text (aperture, shutter, ISO), about once a second, on the main thread. */
+    @Volatile
+    var onCaptureInfo: ((String) -> Unit)? = null
+
+    private var lastInfoAt = 0L
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastInfoAt < 1000) return
+            lastInfoAt = now
+            val aperture = result.get(CaptureResult.LENS_APERTURE)
+            val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val parts = ArrayList<String>()
+            if (aperture != null) parts.add("f/" + String.format(Locale.US, "%.1f", aperture))
+            if (exposureNs != null && exposureNs > 0) {
+                parts.add("1/" + (1_000_000_000.0 / exposureNs).roundToInt())
+            }
+            if (iso != null) parts.add("ISO $iso")
+            if (parts.isNotEmpty()) {
+                val text = parts.joinToString(" • ")
+                mainHandler.post { onCaptureInfo?.invoke(text) }
+            }
+        }
+    }
 
     init {
         startBackgroundThread()
@@ -233,6 +266,12 @@ class Camera2Manager(private val context: Context) {
                 val level = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
                 val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.joinToString(",") ?: ""
                 sb.appendLine("--- camera $id ($facing) hwLevel=$level caps=[$caps]  (9 = HIGH_SPEED_VIDEO)")
+                val apertures = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.joinToString(",") ?: "-"
+                val iso = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                val exposure = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                val evStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                sb.appendLine("apertures=[$apertures] ISO=$iso exposure(ns)=$exposure EV=$evRange step=$evStep")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     sb.appendLine("physical ids: ${ch.physicalCameraIds.joinToString(",")}")
                 }
@@ -402,7 +441,7 @@ class Camera2Manager(private val context: Context) {
                 if (previewSurface != null && previewSurface.isValid) surfaces.add(previewSurface)
 
                 if (config.isHighSpeed) {
-                    startHighSpeedSession(device, config, surfaces, onReady, onError)
+                    startHighSpeedSession(device, cameraId, config, surfaces, onReady, onError)
                 } else {
                     startNormalSession(device, cameraId, config, surfaces, onReady, onError)
                 }
@@ -438,10 +477,15 @@ class Camera2Manager(private val context: Context) {
                     val aeRanges = characteristics
                         .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                         ?: emptyArray()
-                    val chosenRange = aeRanges.firstOrNull { it.lower == config.fps && it.upper == config.fps }
+                    val chosenRange = (if (config.brightness >= 2) {
+                        // lets the camera lower the frame rate in the dark so every frame gets more light
+                        aeRanges.filter { it.upper == config.fps }.minByOrNull { it.lower }
+                    } else null)
+                        ?: aeRanges.firstOrNull { it.lower == config.fps && it.upper == config.fps }
                         ?: aeRanges.filter { it.upper == config.fps }.maxByOrNull { it.lower }
                         ?: Range(config.fps, config.fps)
                     builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
+                    applyBrightness(builder, characteristics, config.brightness)
 
                     val stabilization = characteristics
                         .get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
@@ -452,7 +496,7 @@ class Camera2Manager(private val context: Context) {
                         )
                     }
 
-                    session.setRepeatingRequest(builder.build(), null, backgroundHandler)
+                    session.setRepeatingRequest(builder.build(), captureCallback, backgroundHandler)
                     Log.i(TAG, "Normal session ready, fps range=$chosenRange")
                     mainHandler.post { onReady() }
                 } catch (e: Exception) {
@@ -471,6 +515,7 @@ class Camera2Manager(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun startHighSpeedSession(
         device: CameraDevice,
+        cameraId: String,
         config: VideoConfig,
         surfaces: List<Surface>,
         onReady: () -> Unit,
@@ -489,12 +534,21 @@ class Camera2Manager(private val context: Context) {
                             CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                             Range(config.fpsMin, config.fps)
                         )
+                        try {
+                            applyBrightness(
+                                builder,
+                                cameraManager.getCameraCharacteristics(cameraId),
+                                config.brightness
+                            )
+                        } catch (e: Exception) {
+                            Log.e(TAG, "applyBrightness failed: ${e.message}")
+                        }
                         builder.set(
                             CaptureRequest.CONTROL_AF_MODE,
                             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                         )
                         val requests = highSpeed.createHighSpeedRequestList(builder.build())
-                        highSpeed.setRepeatingBurst(requests, null, backgroundHandler)
+                        highSpeed.setRepeatingBurst(requests, captureCallback, backgroundHandler)
                         Log.i(TAG, "High-speed session ready: ${config.fpsMin}-${config.fps}fps")
                         mainHandler.post { onReady() }
                     } catch (e: Exception) {
@@ -510,6 +564,36 @@ class Camera2Manager(private val context: Context) {
             },
             backgroundHandler
         )
+    }
+
+    /**
+     * Night brightness. At high fps every frame can only be exposed for 1/fps seconds, so the picture is dark.
+     * A positive exposure compensation makes the auto-exposure raise the sensor gain (brighter, a bit noisier).
+     */
+    private fun applyBrightness(
+        builder: CaptureRequest.Builder,
+        characteristics: CameraCharacteristics,
+        level: Int
+    ) {
+        if (level <= 0) return
+        // Variable-aperture phones (e.g. Mate 50 Pro, f/1.4 - f/4.0): ask for the widest opening.
+        // Camera2 only guarantees this with manual exposure, so some phones ignore it; the live readout shows the truth.
+        val apertures = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+        if (apertures != null && apertures.size > 1) {
+            val widest = apertures.minOrNull()
+            if (widest != null) builder.set(CaptureRequest.LENS_APERTURE, widest)
+        }
+        val range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        if (range != null && step != null && step.toDouble() > 0.0) {
+            val wanted = if (level >= 2) {
+                range.upper
+            } else {
+                (2.0 / step.toDouble()).roundToInt().coerceIn(range.lower, range.upper)
+            }
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, wanted)
+            Log.d(TAG, "AE compensation index=$wanted (range=$range step=$step)")
+        }
     }
 
     fun stopCaptureSession() {

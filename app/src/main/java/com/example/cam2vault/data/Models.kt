@@ -18,7 +18,9 @@ data class VideoConfig(
     val useHevc: Boolean = true,
     val isHighSpeed: Boolean = false,
     val fpsMin: Int = fps,
-    val withAudio: Boolean = true
+    val withAudio: Boolean = true,
+    /** 0 = normal, 1 = bright (+2 EV), 2 = max (max EV + lets the fps drop in the dark when the mode allows it) */
+    val brightness: Int = 0
 ) {
     val resolutionString: String
         get() = "${resolution.width}x${resolution.height}"

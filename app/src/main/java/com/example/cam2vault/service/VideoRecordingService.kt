@@ -86,6 +86,9 @@ class VideoRecordingService : Service() {
     // every volume press starts / stops a recording, even with the screen off.
     private val _armed = MutableStateFlow(false)
     val armed: StateFlow<Boolean> = _armed.asStateFlow()
+    private val _captureInfo = MutableStateFlow<String?>(null)
+    /** Live aperture / shutter / ISO text while recording. */
+    val captureInfo: StateFlow<String?> = _captureInfo.asStateFlow()
     private val _startError = MutableStateFlow<String?>(null)
     val startError: StateFlow<String?> = _startError.asStateFlow()
     private var armedConfig: VideoConfig? = null
@@ -291,7 +294,7 @@ class VideoRecordingService : Service() {
         try {
             val probe = Camera2Manager(applicationContext)
             try {
-                probe.normalSessionSlowMoFallback(cameraId, config)?.let { list.add(it to showPreview) }
+                probe.normalSessionSlowMoFallback(cameraId, config)?.let { list.add(it.copy(brightness = config.brightness) to showPreview) }
             } finally {
                 probe.close()
             }
@@ -331,6 +334,7 @@ class VideoRecordingService : Service() {
         withTimeoutOrNull(5000L) { cam.openCamera(cameraId) }
             ?: throw RuntimeException("الكاميرا اتأخرت في الفتح")
         cam.onCameraLost = { stopRecording() }
+        cam.onCaptureInfo = { info -> _captureInfo.value = info }
 
         // 5. Optional floating preview
         var previewSurface: Surface? = null
@@ -473,10 +477,12 @@ class VideoRecordingService : Service() {
 
     private fun detachAndTeardown(wasRecording: Boolean) {
         timerJob?.cancel()
+        _captureInfo.value = null
 
         val cam = activeCamera
         activeCamera = null
         cam?.onCameraLost = null
+        cam?.onCaptureInfo = null
         val recorder = mediaRecorder
         mediaRecorder = null
         val pfd = currentFileDescriptor
