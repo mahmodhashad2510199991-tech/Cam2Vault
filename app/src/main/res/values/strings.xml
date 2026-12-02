@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Cam2Vault</string>
+    <string name="a11y_label">Cam2Vault - التحكم بزراير الصوت</string>
+    <string name="a11y_description">بتخلّي زراير الصوت تبدأ وتوقف التسجيل في Cam2Vault حتى لو التطبيق في الخلفية أو الشاشة مقفولة. الخدمة بتسمع زراير الصوت بس، ومبتقراش حاجة من الشاشة.</string>
 </resources>

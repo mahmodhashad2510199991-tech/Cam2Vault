@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.cam2vault.camera.Camera2Manager
 import com.example.cam2vault.service.VideoRecordingService
+import com.example.cam2vault.service.VolumeKeyAccessibilityService
 import kotlinx.coroutines.flow.MutableStateFlow
 
 @Composable
@@ -88,11 +89,13 @@ fun CameraScreen(
     val orientationMode = 0 // portrait only
 
     var canOverlay by remember { mutableStateOf(AndroidSettings.canDrawOverlays(context)) }
+    var a11yEnabled by remember { mutableStateOf(VolumeKeyAccessibilityService.isEnabled(context)) }
     DisposableEffect(Unit) {
         val lifecycle = (context as? ComponentActivity)?.lifecycle
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 canOverlay = AndroidSettings.canDrawOverlays(context)
+                a11yEnabled = VolumeKeyAccessibilityService.isEnabled(context)
             }
         }
         lifecycle?.addObserver(observer)
@@ -410,6 +413,38 @@ fun CameraScreen(
                     }
                     Spacer(modifier = Modifier.width(12.dp))
                     Switch(checked = armed, onCheckedChange = { toggleArmed() })
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            if (a11yEnabled) {
+                Text(
+                    text = "خدمة الأزرار مفعّلة ✓ زراير الصوت شغالة في الخلفية والشاشة مقفولة",
+                    color = Color(0xFF6EE7B7),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                )
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFFB45309),
+                    modifier = Modifier
+                        .padding(horizontal = 24.dp)
+                        .fillMaxWidth()
+                        .clickable {
+                            try {
+                                context.startActivity(Intent(AndroidSettings.ACTION_ACCESSIBILITY_SETTINGS))
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "افتح الإعدادات ثم إمكانية الوصول", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                ) {
+                    Text(
+                        text = "عشان الزراير تشتغل في الخلفية: اضغط هنا وفعّل \"Cam2Vault - التحكم بزراير الصوت\" (مرة واحدة)",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
                 }
             }
         }

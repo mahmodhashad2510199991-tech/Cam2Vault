@@ -112,6 +112,7 @@ class VideoRecordingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        current = this
         createNotificationChannel()
     }
 
@@ -762,6 +763,7 @@ class VideoRecordingService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (current === this) current = null
         _armed.value = false
         stopRecording()
         releaseMediaSession()
@@ -769,6 +771,10 @@ class VideoRecordingService : Service() {
     }
 
     companion object {
+        /** The running service instance (used by the accessibility service to deliver volume keys). */
+        @Volatile
+        var current: VideoRecordingService? = null
+
         const val TAG = "VideoRecordingService"
         const val CHANNEL_ID = "cam2vault_recording_channel"
         const val NOTIFICATION_ID = 4001
