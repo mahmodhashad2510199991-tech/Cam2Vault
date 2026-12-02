@@ -9,6 +9,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
 import android.media.MediaRecorder
 import android.media.VolumeProvider
 import android.media.session.MediaSession
@@ -20,6 +21,9 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
@@ -40,6 +44,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -76,6 +81,18 @@ class VideoRecordingService : Service() {
     private var activeCamera: Camera2Manager? = null
 
     private val _recordingState = MutableStateFlow(RecordingState())
+
+    // "Armed" = volume-button control is ON: the service stays alive as a foreground service and
+    // every volume press starts / stops a recording, even with the screen off.
+    private val _armed = MutableStateFlow(false)
+    val armed: StateFlow<Boolean> = _armed.asStateFlow()
+    private val _startError = MutableStateFlow<String?>(null)
+    val startError: StateFlow<String?> = _startError.asStateFlow()
+    private var armedConfig: VideoConfig? = null
+    private var armedCameraId: String = "0"
+    private var armedOrientation: Int = 0
+    private var armedShowPreview: Boolean = true
+    private var lastVolumeAt = 0L
     val recordingState = _recordingState.asStateFlow()
 
     data class RecordingState(
@@ -101,8 +118,106 @@ class VideoRecordingService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_RECORDING -> stopRecording()
+            ACTION_DISARM -> disarm()
         }
         return START_NOT_STICKY
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Volume-button control (armed mode)
+    // ---------------------------------------------------------------------------------------------
+
+    /** Turns the volume-button control ON. Must be called while the app is visible (camera access from background). */
+    fun arm(config: VideoConfig, cameraId: String, orientationMode: Int, showPreview: Boolean) {
+        armedConfig = config
+        armedCameraId = cameraId
+        armedOrientation = orientationMode
+        armedShowPreview = showPreview
+        _startError.value = null
+        if (_armed.value) return
+        _armed.value = true
+        ContextCompat.startForegroundService(this, Intent(this, VideoRecordingService::class.java))
+        startServiceForeground(buildIdleNotification())
+        activateMediaSession()
+    }
+
+    /** Turns the volume-button control OFF (and stops any recording in progress). */
+    fun disarm() {
+        if (!_armed.value) return
+        _armed.value = false
+        val st = _recordingState.value
+        if (st.isRecording || st.isStarting) {
+            stopRecording() // teardown ends with stopForeground + stopSelf because we are no longer armed
+        } else {
+            releaseMediaSession()
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+            stopSelf()
+        }
+    }
+
+    /** One volume press: start when idle, stop when recording. Always gives a haptic buzz. */
+    fun handleVolumeKey() {
+        if (!_armed.value) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastVolumeAt < 900) return
+        lastVolumeAt = now
+
+        val st = _recordingState.value
+        when {
+            st.isRecording || st.isStarting -> {
+                vibrate(VIB_STOP)
+                stopRecording()
+            }
+            startJob?.isActive == true || teardownJob?.isActive == true -> {
+                // still busy finishing the previous recording: ignore this press
+            }
+            else -> {
+                val cfg = armedConfig ?: return
+                vibrate(VIB_START)
+                startRecording(cfg, armedCameraId, armedOrientation, armedShowPreview) { ok, msg ->
+                    if (!ok) {
+                        vibrate(VIB_ERROR)
+                        _startError.value = msg
+                        notifyIdle()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun notifyIdle() {
+        if (!_armed.value) return
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildIdleNotification())
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun vibrate(kind: Int) {
+        try {
+            val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            val effect = when (kind) {
+                VIB_START -> VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE)
+                VIB_STOP -> VibrationEffect.createWaveform(longArrayOf(0, 80, 90, 80), -1)
+                else -> VibrationEffect.createOneShot(500, VibrationEffect.DEFAULT_AMPLITUDE)
+            }
+            // ALARM usage so the buzz is not suppressed while the microphone is recording
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            vibrator.vibrate(effect, attrs)
+        } catch (e: Exception) {
+            Log.e(TAG, "vibrate failed: ${e.message}")
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -125,6 +240,7 @@ class VideoRecordingService : Service() {
             onResult(false, "استنى ثانية لحد ما اللي فات يخلص")
             return
         }
+        _startError.value = null
         _recordingState.value = RecordingState(isStarting = true, activeConfig = config)
 
         startJob = serviceScope.launch {
@@ -200,8 +316,10 @@ class VideoRecordingService : Service() {
 
         // 2. Keep CPU awake + foreground service (camera|microphone)
         acquireWakeLock()
-        ContextCompat.startForegroundService(this, Intent(this, VideoRecordingService::class.java))
-        startServiceForeground(config)
+        if (!_armed.value) {
+            ContextCompat.startForegroundService(this, Intent(this, VideoRecordingService::class.java))
+        }
+        startServiceForeground(buildRecordingNotification(config, 0L))
 
         // 3. MediaRecorder
         val hint = orientationHint(cam.getSensorOrientation(cameraId), orientationMode)
@@ -215,7 +333,9 @@ class VideoRecordingService : Service() {
 
         // 5. Optional floating preview
         var previewSurface: Surface? = null
-        if (withPreview && Settings.canDrawOverlays(this)) {
+        // No preview window when the screen is off (it would never get a surface and only delay the start)
+        val screenOn = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+        if (withPreview && screenOn && Settings.canDrawOverlays(this)) {
             val preview = FloatingPreview(this)
             floatingPreview = preview
             val bufferW = if (config.isHighSpeed) config.resolution.width else 1280
@@ -257,7 +377,7 @@ class VideoRecordingService : Service() {
             currentFileName = uri.lastPathSegment
         )
 
-        activateMediaSession()
+        if (!_armed.value) activateMediaSession()
         startTimer(config)
         Log.i(TAG, "Recording started: ${config.label} ${config.codecName}")
     }
@@ -419,16 +539,20 @@ class VideoRecordingService : Service() {
             }
 
             _recordingState.value = RecordingState(savedUri = savedUri)
-            try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } catch (_: Exception) {
+            if (_armed.value) {
+                // Back to "ready": keep the foreground service and the volume-button control alive
+                notifyIdle()
+            } else {
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                }
+                stopSelf()
             }
-            stopSelf()
         }
     }
 
-    private fun startServiceForeground(config: VideoConfig) {
-        val notification = buildRecordingNotification(config, 0L)
+    private fun startServiceForeground(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
@@ -526,7 +650,7 @@ class VideoRecordingService : Service() {
             )
             session.setPlaybackToRemote(object : VolumeProvider(VOLUME_CONTROL_RELATIVE, 100, 50) {
                 override fun onAdjustVolume(direction: Int) {
-                    if (direction != 0) VolumeKeyController.trigger()
+                    if (direction != 0) serviceScope.launch { handleVolumeKey() }
                 }
             })
             session.isActive = true
@@ -549,7 +673,7 @@ class VideoRecordingService : Service() {
         currentFileDescriptor = null
         floatingPreview?.hide()
         floatingPreview = null
-        releaseMediaSession()
+        if (!_armed.value) releaseMediaSession()
         releaseWakeLock()
     }
 
@@ -602,9 +726,45 @@ class VideoRecordingService : Service() {
             .build()
     }
 
+    private fun buildIdleNotification(): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openPendingIntent = PendingIntent.getActivity(
+            this, 0, openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val disarmIntent = Intent(this, VideoRecordingService::class.java).apply {
+            action = ACTION_DISARM
+        }
+        val disarmPendingIntent = PendingIntent.getService(
+            this, 2, disarmIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val label = armedConfig?.label ?: ""
+        val error = _startError.value?.lines()?.lastOrNull()
+        val text = if (error != null) "فشل آخر مرة: $error" else "$label • دوس زرار الصوت للبدء / الإيقاف"
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("جاهز للتسجيل")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentIntent(openPendingIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "إيقاف التحكم", disarmPendingIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .build()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        _armed.value = false
         stopRecording()
+        releaseMediaSession()
         serviceScope.cancel()
     }
 
@@ -613,5 +773,9 @@ class VideoRecordingService : Service() {
         const val CHANNEL_ID = "cam2vault_recording_channel"
         const val NOTIFICATION_ID = 4001
         const val ACTION_STOP_RECORDING = "com.example.cam2vault.action.STOP"
+        const val ACTION_DISARM = "com.example.cam2vault.action.DISARM"
+        private const val VIB_START = 0
+        private const val VIB_STOP = 1
+        private const val VIB_ERROR = 2
     }
 }

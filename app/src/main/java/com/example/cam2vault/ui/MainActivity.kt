@@ -23,7 +23,6 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.example.cam2vault.camera.Camera2Manager
 import com.example.cam2vault.service.VideoRecordingService
-import com.example.cam2vault.service.VolumeKeyController
 import com.example.cam2vault.ui.theme.Cam2VaultTheme
 import kotlinx.coroutines.launch
 
@@ -70,21 +69,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // While the volume-button control is ON, the volume keys start / stop recording instead of changing the volume
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
-            VolumeKeyController.onVolumeKey != null
-        ) {
-            if (event?.repeatCount == 0) VolumeKeyController.trigger()
-            return true
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            val service = recordingService
+            if (service != null && service.armed.value) {
+                if (event?.repeatCount == 0) service.handleVolumeKey()
+                return true
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
-            VolumeKeyController.onVolumeKey != null
-        ) {
-            return true
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            if (recordingService?.armed?.value == true) return true
         }
         return super.onKeyUp(keyCode, event)
     }

@@ -34,6 +34,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -58,7 +59,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.cam2vault.camera.Camera2Manager
 import com.example.cam2vault.service.VideoRecordingService
-import com.example.cam2vault.service.VolumeKeyController
 import kotlinx.coroutines.flow.MutableStateFlow
 
 @Composable
@@ -79,7 +79,6 @@ fun CameraScreen(
     var previewEnabled by remember { mutableStateOf(prefs.getBoolean("preview", true)) }
     var previewHidden by remember { mutableStateOf(false) }
 
-    var lastError by remember { mutableStateOf<String?>(null) }
     var diagText by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
 
@@ -107,31 +106,23 @@ fun CameraScreen(
     val recordingState by stateFlow.collectAsState()
     val busy = recordingState.isRecording || recordingState.isStarting
 
-    // One toggle used by the on-screen button and by the volume buttons
-    val toggleRecording = rememberUpdatedState<() -> Unit> {
+    val armedFlow = remember(service) { service?.armed ?: MutableStateFlow(false) }
+    val armed by armedFlow.collectAsState()
+    val errorFlow = remember(service) { service?.startError ?: MutableStateFlow<String?>(null) }
+    val lastError by errorFlow.collectAsState()
+
+    // ON: the volume buttons start / stop recording (even with the screen off) until it is turned OFF
+    val toggleArmed: () -> Unit = {
         val s = getService()
         if (s == null) {
             Toast.makeText(context, "الخدمة لسه بتجهز، جرّب تاني", Toast.LENGTH_SHORT).show()
+        } else if (armed) {
+            s.disarm()
         } else {
-            val st = s.recordingState.value
-            if (st.isRecording) {
-                s.stopRecording()
-            } else if (!st.isStarting) {
-                lastError = null
-                previewHidden = false
-                val camId = if (selectedConfig.isHighSpeed) slowCameraId else cameraId
-                s.startRecording(selectedConfig, camId, orientationMode, previewEnabled) { ok, msg ->
-                    if (!ok) {
-                        lastError = msg ?: "فشل بدء التسجيل"
-                        Toast.makeText(context, "فشل بدء التسجيل", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
+            previewHidden = false
+            val camId = if (selectedConfig.isHighSpeed) slowCameraId else cameraId
+            s.arm(selectedConfig, camId, orientationMode, previewEnabled)
         }
-    }
-    DisposableEffect(Unit) {
-        VolumeKeyController.onVolumeKey = { toggleRecording.value() }
-        onDispose { VolumeKeyController.onVolumeKey = null }
     }
 
     val diag = diagText
@@ -173,7 +164,7 @@ fun CameraScreen(
                     title = modes.uhd60.label,
                     subtitle = "${modes.uhd60.codecName} • ${modes.uhd60.formattedBitrate}",
                     selected = selectedConfig.id == modes.uhd60.id,
-                    enabled = !busy,
+                    enabled = !busy && !armed,
                     modifier = Modifier.weight(1f),
                     onClick = { selectedId = modes.uhd60.id }
                 )
@@ -182,7 +173,7 @@ fun CameraScreen(
                         title = slowMo.label,
                         subtitle = "${slowMo.codecName} • ${slowMo.formattedBitrate}" + (if (slowMo.withAudio) "" else " • بدون صوت"),
                         selected = selectedConfig.id == slowMo.id,
-                        enabled = !busy,
+                        enabled = !busy && !armed,
                         modifier = Modifier.weight(1f),
                         onClick = { selectedId = slowMo.id }
                     )
@@ -253,7 +244,7 @@ fun CameraScreen(
                     shape = RoundedCornerShape(12.dp),
                     color = Color.Black.copy(alpha = 0.65f),
                     border = BorderStroke(1.dp, Color(0x55FFFFFF)),
-                    modifier = Modifier.clickable(enabled = !busy) {
+                    modifier = Modifier.clickable(enabled = !busy && !armed) {
                         previewEnabled = !previewEnabled
                         prefs.edit().putBoolean("preview", previewEnabled).apply()
                     }
@@ -386,20 +377,40 @@ fun CameraScreen(
                 )
             }
 
-            Box(
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = if (armed) Color(0xFF064E3B) else Color(0xFF1E293B),
+                border = BorderStroke(2.dp, if (armed) Color(0xFF10B981) else Color(0x55FFFFFF)),
                 modifier = Modifier
-                    .size(80.dp)
-                    .clip(CircleShape)
-                    .border(4.dp, Color.White, CircleShape)
-                    .clickable { toggleRecording.value() },
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 24.dp)
+                    .fillMaxWidth()
+                    .clickable { toggleArmed() }
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(if (recordingState.isRecording) 32.dp else 64.dp)
-                        .clip(if (recordingState.isRecording) RoundedCornerShape(6.dp) else CircleShape)
-                        .background(Color.Red)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (armed) "التحكم بزراير الصوت: شغّال" else "التحكم بزراير الصوت: مقفول",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (armed) {
+                                "دوس زرار الصوت للبدء، ودوسه تاني للإيقاف (حتى والشاشة مقفولة)"
+                            } else {
+                                "شغّله، وبعدها زراير الصوت هي اللي بتبدأ وتوقف التسجيل"
+                            },
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 12.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(checked = armed, onCheckedChange = { toggleArmed() })
+                }
             }
         }
     }

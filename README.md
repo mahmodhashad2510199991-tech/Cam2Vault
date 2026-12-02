@@ -1,6 +1,6 @@
 # Cam2Vault — Native Android 14+ HEVC Background Video Recorder
 
-**Two modes only:** 4K @ 60fps, and 1080p @ 120fps (high-speed API when the phone offers it, otherwise a normal Camera2 session). The recording service owns the camera, so recording survives the app being closed. The floating preview is small by default, can be dragged, pinch-resized, switched off, or hidden while recording.
+**Two modes only:** 4K @ 60fps, and 1080p @ 120fps (high-speed API when the phone offers it, otherwise a normal Camera2 session). The recording service owns the camera, so recording survives the app being closed. Recording is controlled with a single ON/OFF switch: while it is ON the volume buttons start / stop recording (even with the screen off) and every press gives a haptic buzz. The floating preview is small by default, can be dragged, pinch-resized, switched off, or hidden while recording.
 
 Cam2Vault is a production-grade native Android app in Kotlin implementing high-efficiency HEVC (H.265) video recording that continues flawlessly even when the user locks their screen or switches apps.
 

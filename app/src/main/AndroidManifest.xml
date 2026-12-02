@@ -17,6 +17,9 @@
     <!-- Floating preview window over other apps -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
+    <!-- Haptic feedback when the volume buttons start / stop recording -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!-- Keep CPU awake when screen turns off during recording -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
