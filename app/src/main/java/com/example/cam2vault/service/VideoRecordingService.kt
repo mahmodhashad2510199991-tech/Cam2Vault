@@ -36,6 +36,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +68,9 @@ class VideoRecordingService : Service() {
     private var recordingStartTime = 0L
     private var timerJob: Job? = null
     private var startJob: Job? = null
+    private var teardownJob: Job? = null
+    // Never cancelled in onDestroy: camera/recorder teardown must finish even if the service dies.
+    private val teardownScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var mediaSession: MediaSession? = null
     private var floatingPreview: FloatingPreview? = null
     private var activeCamera: Camera2Manager? = null
@@ -113,20 +117,24 @@ class VideoRecordingService : Service() {
         config: VideoConfig,
         cameraId: String,
         orientationMode: Int,
+        showPreview: Boolean,
         onResult: (Boolean, String?) -> Unit
     ) {
         val state = _recordingState.value
-        if (state.isRecording || state.isStarting || startJob?.isActive == true) {
-            onResult(false, "التسجيل شغال بالفعل")
+        if (state.isRecording || state.isStarting || startJob?.isActive == true || teardownJob?.isActive == true) {
+            onResult(false, "استنى ثانية لحد ما اللي فات يخلص")
             return
         }
         _recordingState.value = RecordingState(isStarting = true, activeConfig = config)
 
         startJob = serviceScope.launch {
             val errors = ArrayList<String>()
-            val attempts = buildAttempts(config)
+            val attempts = buildAttempts(config, cameraId, showPreview)
             for ((index, attempt) in attempts.withIndex()) {
-                if (index > 0) delay(500) // let the camera fully close before retrying
+                if (index > 0) {
+                    teardownJob?.join() // wait until the previous attempt released the camera
+                    delay(300)
+                }
                 _recordingState.value = RecordingState(isStarting = true, activeConfig = attempt.first)
                 try {
                     doStart(attempt.first, cameraId, orientationMode, attempt.second)
@@ -136,30 +144,49 @@ class VideoRecordingService : Service() {
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Start attempt ${index + 1}/${attempts.size} failed: ${e.message}", e)
-                    errors.add(e.message ?: e.javaClass.simpleName)
+                    errors.add("${index + 1}) ${e.message ?: e.javaClass.simpleName}")
                     abortStart()
                 }
             }
-            onResult(false, errors.distinct().take(2).joinToString(" | ").ifEmpty { "فشل بدء التسجيل" })
+            onResult(false, errors.joinToString("\n").ifEmpty { "فشل بدء التسجيل" })
         }
     }
 
     /**
-     * Slow-mo is fragile across phones, so it is tried in order:
-     * HEVC + preview -> H.264 + preview -> H.264 without preview. 4K60 is tried once.
+     * The 120fps mode can go through the high-speed API, which is fragile across phones, so it is tried in order:
+     * 1) high-speed session (HEVC), 2) high-speed session (H.264, no preview),
+     * 3) the same mode through a normal session. 4K60 is tried once.
      */
-    private fun buildAttempts(config: VideoConfig): List<Pair<VideoConfig, Boolean>> {
-        if (!config.isHighSpeed) return listOf(config to true)
+    private fun buildAttempts(
+        config: VideoConfig,
+        cameraId: String,
+        showPreview: Boolean
+    ): List<Pair<VideoConfig, Boolean>> {
+        if (!config.isHighSpeed) return listOf(config to showPreview)
         val list = ArrayList<Pair<VideoConfig, Boolean>>()
-        list.add(config to true)
+        list.add(config to showPreview)
         val h264 = if (config.useHevc) {
             config.copy(useHevc = false, bitrate = (config.bitrate * 3L / 2).coerceAtMost(80_000_000L).toInt())
         } else {
             config
         }
-        if (config.useHevc) list.add(h264 to true)
         list.add(h264 to false)
+        try {
+            val probe = Camera2Manager(applicationContext)
+            try {
+                probe.normalSessionSlowMoFallback(cameraId, config)?.let { list.add(it to showPreview) }
+            } finally {
+                probe.close()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "fallback probe failed: ${e.message}")
+        }
         return list
+    }
+
+    /** Hide / show the floating preview while recording (the recording is not affected). */
+    fun setPreviewHidden(hidden: Boolean) {
+        floatingPreview?.setHidden(hidden)
     }
 
     private suspend fun doStart(config: VideoConfig, cameraId: String, orientationMode: Int, withPreview: Boolean) {
@@ -178,11 +205,12 @@ class VideoRecordingService : Service() {
 
         // 3. MediaRecorder
         val hint = orientationHint(cam.getSensorOrientation(cameraId), orientationMode)
-        val recorder = buildRecorder(config, hint, pfd)
+        val recorder = blockingCall(6000L, "تجهيز المسجّل") { buildRecorder(config, hint, pfd) }
         mediaRecorder = recorder
 
         // 4. Camera (owned by this service)
-        cam.openCamera(cameraId)
+        withTimeoutOrNull(5000L) { cam.openCamera(cameraId) }
+            ?: throw RuntimeException("الكاميرا اتأخرت في الفتح")
         cam.onCameraLost = { stopRecording() }
 
         // 5. Optional floating preview
@@ -203,19 +231,22 @@ class VideoRecordingService : Service() {
 
         // 6. Capture session (normal for 4K60, constrained high-speed for slow-mo)
         val recorderSurface = recorder.surface
-        suspendCancellableCoroutine<Unit> { c ->
-            cam.startRecordingCaptureSession(
-                cameraId = cameraId,
-                config = config,
-                recorderSurface = recorderSurface,
-                previewSurface = previewSurface,
-                onReady = { if (c.isActive) c.resume(Unit) },
-                onError = { msg -> if (c.isActive) c.resumeWithException(RuntimeException(msg)) }
-            )
+        val ready = withTimeoutOrNull(5000L) {
+            suspendCancellableCoroutine<Unit> { c ->
+                cam.startRecordingCaptureSession(
+                    cameraId = cameraId,
+                    config = config,
+                    recorderSurface = recorderSurface,
+                    previewSurface = previewSurface,
+                    onReady = { if (c.isActive) c.resume(Unit) },
+                    onError = { msg -> if (c.isActive) c.resumeWithException(RuntimeException(msg)) }
+                )
+            }
         }
+        if (ready == null) throw RuntimeException("الكاميرا مردّتش على إعداد ${config.label}")
 
         // 7. Frames are flowing: start the encoder
-        recorder.start()
+        blockingCall(6000L, "بدء التسجيل") { recorder.start() }
         recordingStartTime = SystemClock.elapsedRealtime()
 
         _recordingState.value = RecordingState(
@@ -229,6 +260,20 @@ class VideoRecordingService : Service() {
         activateMediaSession()
         startTimer(config)
         Log.i(TAG, "Recording started: ${config.label} ${config.codecName}")
+    }
+
+    /**
+     * Runs a call that may block (MediaRecorder / camera binder) on a background thread and gives up
+     * after [timeoutMs], so a misbehaving driver can never freeze the app.
+     */
+    private suspend fun <T : Any> blockingCall(timeoutMs: Long, what: String, block: () -> T): T {
+        val deferred = teardownScope.async(Dispatchers.IO) { block() }
+        val result = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (result == null) {
+            deferred.cancel()
+            throw RuntimeException("$what اتأخر أكتر من ${timeoutMs / 1000} ثواني")
+        }
+        return result
     }
 
     private fun buildRecorder(config: VideoConfig, orientationHint: Int, pfd: ParcelFileDescriptor): MediaRecorder {
@@ -285,41 +330,13 @@ class VideoRecordingService : Service() {
 
     /** Start failed or was cancelled: release everything and delete the half-written file. */
     private fun abortStart() {
-        timerJob?.cancel()
-        activeCamera?.let {
-            it.onCameraLost = null
-            it.stopCaptureSession()
-            it.close()
-        }
-        activeCamera = null
-        try {
-            mediaRecorder?.release()
-        } catch (_: Exception) {
-        }
-        mediaRecorder = null
-        try {
-            currentFileDescriptor?.close()
-        } catch (_: Exception) {
-        }
-        currentVideoUri?.let {
-            try {
-                contentResolver.delete(it, null, null)
-            } catch (_: Exception) {
-            }
-        }
-        currentVideoUri = null
-        cleanupRecording()
-        _recordingState.value = RecordingState()
-        try {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } catch (_: Exception) {
-        }
-        stopSelf()
+        detachAndTeardown(wasRecording = false)
     }
 
     /**
-     * Gracefully stops recording, releases the camera, closes MediaRecorder and finalizes the
-     * MediaStore entry (a recording that is too short to be valid is deleted instead of kept broken).
+     * Stops recording. The UI returns to idle immediately; the blocking part (stopping the encoder,
+     * closing the camera) runs in the background with a timeout and then finalizes the MediaStore entry
+     * (a recording that is too short to be valid is deleted instead of kept broken).
      */
     fun stopRecording() {
         val state = _recordingState.value
@@ -330,60 +347,84 @@ class VideoRecordingService : Service() {
             }
             return
         }
+        detachAndTeardown(wasRecording = true)
+    }
 
+    private fun detachAndTeardown(wasRecording: Boolean) {
         timerJob?.cancel()
 
-        activeCamera?.let {
-            it.onCameraLost = null
-            it.stopCaptureSession()
-        }
-
-        var stoppedCleanly = true
-        val recorder = mediaRecorder
-        try {
-            recorder?.stop()
-        } catch (e: Exception) {
-            stoppedCleanly = false
-            Log.e(TAG, "MediaRecorder.stop failed (recording too short?): ${e.message}")
-        }
-        try {
-            recorder?.reset()
-            recorder?.release()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing MediaRecorder: ${e.message}")
-        }
-        mediaRecorder = null
-
-        activeCamera?.close()
+        val cam = activeCamera
         activeCamera = null
-
-        try {
-            currentFileDescriptor?.close()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error closing file descriptor", e)
-        }
-
+        cam?.onCameraLost = null
+        val recorder = mediaRecorder
+        mediaRecorder = null
+        val pfd = currentFileDescriptor
         val uri = currentVideoUri
-        var savedUri: Uri? = null
-        if (uri != null) {
-            if (stoppedCleanly) {
-                finalizeMediaStoreVideo(uri, SystemClock.elapsedRealtime() - recordingStartTime)
-                savedUri = uri
-            } else {
-                try {
-                    contentResolver.delete(uri, null, null)
-                } catch (_: Exception) {
-                }
-            }
-        }
+        currentVideoUri = null
+        val startedAt = recordingStartTime
 
         cleanupRecording()
-        currentVideoUri = null
+        _recordingState.value = RecordingState()
 
-        _recordingState.value = RecordingState(savedUri = savedUri)
+        teardownJob = teardownScope.launch {
+            val work = async(Dispatchers.IO) {
+                var clean = true
+                try {
+                    cam?.stopCaptureSession()
+                } catch (e: Exception) {
+                    Log.e(TAG, "stopCaptureSession failed: ${e.message}")
+                }
+                try {
+                    recorder?.stop()
+                } catch (e: Exception) {
+                    clean = false
+                    Log.e(TAG, "MediaRecorder.stop failed (recording too short?): ${e.message}")
+                }
+                try {
+                    recorder?.reset()
+                    recorder?.release()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error releasing MediaRecorder: ${e.message}")
+                }
+                try {
+                    cam?.close()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error closing camera: ${e.message}")
+                }
+                try {
+                    pfd?.close()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error closing file descriptor: ${e.message}")
+                }
+                clean
+            }
+            val clean = withTimeoutOrNull(8000L) { work.await() }
+            if (clean == null) Log.e(TAG, "Teardown timed out, the driver did not answer")
 
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+            var savedUri: Uri? = null
+            if (uri != null) {
+                if (wasRecording && clean == true) {
+                    try {
+                        finalizeMediaStoreVideo(uri, SystemClock.elapsedRealtime() - startedAt)
+                        savedUri = uri
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Finalize failed: ${e.message}")
+                    }
+                } else {
+                    try {
+                        contentResolver.delete(uri, null, null)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            _recordingState.value = RecordingState(savedUri = savedUri)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
+            stopSelf()
+        }
     }
 
     private fun startServiceForeground(config: VideoConfig) {

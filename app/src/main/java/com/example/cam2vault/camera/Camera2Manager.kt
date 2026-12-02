@@ -7,6 +7,7 @@ import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.CamcorderProfile
 import android.media.MediaCodecList
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -23,8 +24,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 /**
  * Camera2 helper.
  *
- * - [queryModes] returns the two supported modes: 4K 60fps and 1080p slow-motion (240fps when the
- *   phone exposes it through the constrained high-speed API).
+ * - [queryModes] returns the two supported modes: 4K 60fps and 1080p 120fps.
  * - The recording service owns an instance of this class for the whole recording, so recording does
  *   not depend on the Activity staying alive.
  */
@@ -60,16 +60,16 @@ class Camera2Manager(private val context: Context) {
     // ---------------------------------------------------------------------------------------------
 
     fun queryModes(cameraId: String): RecordingModes {
-        val map = try {
+        val ch = try {
             cameraManager.getCameraCharacteristics(cameraId)
-                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to read stream map", e)
+            Log.e(TAG, "Failed to read characteristics", e)
             null
         }
+        val map = ch?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         return RecordingModes(
             uhd60 = build4k60(cameraId, map),
-            slowMo = if (map != null) buildSlowMo(map) else null
+            slowMo = if (map != null && ch != null) buildSlowMo(map, ch) else null
         )
     }
 
@@ -102,54 +102,178 @@ class Camera2Manager(private val context: Context) {
     }
 
     /**
-     * Slow-motion: prefers 1920x1080 @ 240fps. If the phone does not offer that through the
-     * high-speed API, falls back to the best combination it does offer (the real numbers are shown in the UI).
+     * 120fps mode (1080p). Prefers the constrained high-speed API when the phone offers a 120fps range,
+     * otherwise a normal Camera2 session with a constant 120fps AE range. Null if neither exists.
      */
-    private fun buildSlowMo(map: StreamConfigurationMap): VideoConfig? {
+    private fun buildSlowMo(map: StreamConfigurationMap, ch: CameraCharacteristics): VideoConfig? {
+        val target = 120
         val sizes = try {
             map.highSpeedVideoSizes
         } catch (e: Exception) {
             null
-        } ?: return null
-        if (sizes.isEmpty()) return null
-
-        val candidates = ArrayList<Pair<Size, Range<Int>>>()
-        for (s in sizes) {
-            val ranges = try {
-                map.getHighSpeedVideoFpsRangesFor(s)
-            } catch (e: Exception) {
-                null
-            } ?: continue
-            val maxUpper = ranges.maxOfOrNull { it.upper } ?: continue
-            val best = ranges.filter { it.upper == maxUpper }.maxByOrNull { it.lower } ?: continue
-            candidates.add(s to best)
         }
-        if (candidates.isEmpty()) return null
+        if (sizes != null) {
+            val candidates = ArrayList<Pair<Size, Range<Int>>>()
+            for (s in sizes) {
+                val ranges = try {
+                    map.getHighSpeedVideoFpsRangesFor(s)
+                } catch (e: Exception) {
+                    null
+                } ?: continue
+                val best = ranges.filter { it.upper == target }.maxByOrNull { it.lower } ?: continue
+                candidates.add(s to best)
+            }
+            val chosen = candidates.firstOrNull { it.first.width == 1920 && it.first.height == 1080 }
+                ?: candidates.maxByOrNull { it.first.width * it.first.height }
+            if (chosen != null) {
+                val size = chosen.first
+                val range = chosen.second
+                val hevc = chooseHevc(size.width, size.height, target)
+                Log.d(TAG, "120fps high-speed: ${size.width}x${size.height} range=$range hevc=$hevc")
+                return VideoConfig(
+                    id = "slowmo",
+                    resolution = size,
+                    fps = target,
+                    fpsMin = range.lower,
+                    bitrate = bitrateFor(size.width, size.height, target, hevc),
+                    label = "${size.height}p • ${target}fps",
+                    useHevc = hevc,
+                    isHighSpeed = true,
+                    // No audio in high-speed sessions (a mic attached makes many phones fail).
+                    withAudio = false
+                )
+            }
+        }
+        return normal120(map, ch)
+    }
 
-        val chosen =
-            candidates.firstOrNull { it.first.width == 1920 && it.first.height == 1080 && it.second.upper >= 240 }
-                ?: candidates.filter { it.second.upper >= 240 }
-                    .maxByOrNull { it.first.width * it.first.height }
-                ?: candidates.firstOrNull { it.first.width == 1920 && it.first.height == 1080 }
-                ?: candidates.maxByOrNull { it.second.upper * 100_000_000L + it.first.width * it.first.height }
-                ?: return null
+    /** 1080p @ 120fps through a normal Camera2 session (needs a 120fps AE range and recorder support). */
+    private fun normal120(map: StreamConfigurationMap, ch: CameraCharacteristics): VideoConfig? {
+        return try {
+            val target = 120
+            val size = Size(1920, 1080)
+            val sizes = map.getOutputSizes(MediaRecorder::class.java) ?: return null
+            if (sizes.none { it.width == size.width && it.height == size.height }) return null
+            val minDurationNs = map.getOutputMinFrameDuration(MediaRecorder::class.java, size)
+            val sizeMaxFps = if (minDurationNs > 0) (1_000_000_000.0 / minDurationNs).toInt() else 0
+            val aeOk = (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray())
+                .any { it.upper == target }
+            if (sizeMaxFps < target || !aeOk) return null
+            val hevc = chooseHevc(size.width, size.height, target)
+            VideoConfig(
+                id = "slowmo",
+                resolution = size,
+                fps = target,
+                bitrate = bitrateFor(size.width, size.height, target, hevc),
+                label = "${size.height}p • ${target}fps",
+                useHevc = hevc,
+                isHighSpeed = false,
+                withAudio = true
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "normal120 failed", e)
+            null
+        }
+    }
 
-        val size = chosen.first
-        val range = chosen.second
-        val hevc = chooseHevc(size.width, size.height, range.upper)
-        Log.d(TAG, "SlowMo chosen: ${size.width}x${size.height} range=$range hevc=$hevc")
-        return VideoConfig(
-            id = "slowmo",
-            resolution = size,
-            fps = range.upper,
-            fpsMin = range.lower,
-            bitrate = bitrateFor(size.width, size.height, range.upper, hevc),
-            label = "Slow-Mo ${size.height}p • ${range.upper}fps",
-            useHevc = hevc,
-            isHighSpeed = true,
-            // Audio is not recorded in slow-motion (high-speed sessions often fail with a mic attached).
-            withAudio = false
+    /** Fallback used when the high-speed 120fps session fails: the same mode through a normal session. */
+    fun normalSessionSlowMoFallback(cameraId: String, base: VideoConfig): VideoConfig? {
+        return try {
+            val ch = cameraManager.getCameraCharacteristics(cameraId)
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+            normal120(map, ch)
+        } catch (e: Exception) {
+            Log.e(TAG, "normalSessionSlowMoFallback failed", e)
+            null
+        }
+    }
+
+    /** Finds a back camera that exposes high-speed recording to apps (the default camera is checked first). */
+    fun findSlowMo(defaultId: String): Pair<String, VideoConfig>? {
+        val ids = ArrayList<String>()
+        ids.add(defaultId)
+        for (id in cameraManager.cameraIdList) if (id != defaultId) ids.add(id)
+        for (id in ids) {
+            try {
+                val ch = cameraManager.getCameraCharacteristics(id)
+                if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                val cfg = buildSlowMo(map, ch)
+                if (cfg != null) return Pair(id, cfg)
+            } catch (e: Exception) {
+                Log.e(TAG, "findSlowMo($id) failed: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    /** Plain-text report of what the phone exposes to apps (used to debug slow-mo on a specific phone). */
+    fun diagnostics(defaultId: String): String {
+        val sb = StringBuilder()
+        sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("Default back camera: $defaultId")
+        sb.appendLine(
+            "HEVC enc: 1080p240=${encoderSupports("video/hevc", 1920, 1080, 240)} " +
+                    "1080p120=${encoderSupports("video/hevc", 1920, 1080, 120)} " +
+                    "4K60=${encoderSupports("video/hevc", 3840, 2160, 60)}"
         )
+        sb.appendLine(
+            "AVC enc: 1080p240=${encoderSupports("video/avc", 1920, 1080, 240)} " +
+                    "1080p120=${encoderSupports("video/avc", 1920, 1080, 120)} " +
+                    "4K60=${encoderSupports("video/avc", 3840, 2160, 60)}"
+        )
+        for (id in cameraManager.cameraIdList) {
+            try {
+                val ch = cameraManager.getCameraCharacteristics(id)
+                val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
+                    CameraCharacteristics.LENS_FACING_BACK -> "back"
+                    CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                    else -> "external"
+                }
+                val level = ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.joinToString(",") ?: ""
+                sb.appendLine("--- camera $id ($facing) hwLevel=$level caps=[$caps]  (9 = HIGH_SPEED_VIDEO)")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    sb.appendLine("physical ids: ${ch.physicalCameraIds.joinToString(",")}")
+                }
+                val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                if (map == null) {
+                    sb.appendLine("no stream map")
+                    continue
+                }
+                val hs = try {
+                    map.highSpeedVideoSizes
+                } catch (e: Exception) {
+                    null
+                }
+                if (hs == null || hs.isEmpty()) {
+                    sb.appendLine("high-speed sizes: none")
+                } else {
+                    for (size in hs) {
+                        val ranges = try {
+                            map.getHighSpeedVideoFpsRangesFor(size).joinToString(" ")
+                        } catch (e: Exception) {
+                            "?"
+                        }
+                        sb.appendLine("HS ${size.width}x${size.height}: $ranges")
+                    }
+                }
+                val ae = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString(" ") ?: ""
+                sb.appendLine("AE ranges: $ae")
+                for (size in listOf(Size(3840, 2160), Size(1920, 1080))) {
+                    val d = try {
+                        map.getOutputMinFrameDuration(MediaRecorder::class.java, size)
+                    } catch (e: Exception) {
+                        0L
+                    }
+                    val fps = if (d > 0) (1_000_000_000.0 / d).toInt() else 0
+                    sb.appendLine("recorder ${size.width}x${size.height}: maxFps=$fps")
+                }
+            } catch (e: Exception) {
+                sb.appendLine("camera $id error: ${e.message}")
+            }
+        }
+        return sb.toString()
     }
 
     private fun profileFrameRate(cameraId: String, size: Size): Int {
@@ -204,35 +328,43 @@ class Camera2Manager(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun openCamera(cameraId: String): CameraDevice = suspendCancellableCoroutine { cont ->
-        try {
-            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    if (cont.isActive) cont.resume(camera) else camera.close()
-                }
-
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                    if (cont.isActive) {
-                        cont.resumeWithException(RuntimeException("الكاميرا اتفصلت"))
-                    } else {
-                        mainHandler.post { onCameraLost?.invoke() }
+        val handler = backgroundHandler
+        if (handler == null) {
+            cont.resumeWithException(IllegalStateException("الكاميرا اتقفلت"))
+            return@suspendCancellableCoroutine
+        }
+        // openCamera() is a blocking binder call on some phones: keep it off the main thread.
+        handler.post {
+            try {
+                cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        cameraDevice = camera
+                        if (cont.isActive) cont.resume(camera) else camera.close()
                     }
-                }
 
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
-                    if (cont.isActive) {
-                        cont.resumeWithException(RuntimeException("فشل فتح الكاميرا (كود $error)"))
-                    } else {
-                        mainHandler.post { onCameraLost?.invoke() }
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        cameraDevice = null
+                        if (cont.isActive) {
+                            cont.resumeWithException(RuntimeException("الكاميرا اتفصلت"))
+                        } else {
+                            mainHandler.post { onCameraLost?.invoke() }
+                        }
                     }
-                }
-            }, backgroundHandler)
-        } catch (e: Exception) {
-            if (cont.isActive) cont.resumeWithException(e)
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close()
+                        cameraDevice = null
+                        if (cont.isActive) {
+                            cont.resumeWithException(RuntimeException("فشل فتح الكاميرا (كود $error)"))
+                        } else {
+                            mainHandler.post { onCameraLost?.invoke() }
+                        }
+                    }
+                }, handler)
+            } catch (e: Exception) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
         }
     }
 
@@ -249,30 +381,35 @@ class Camera2Manager(private val context: Context) {
         onError: (String) -> Unit
     ) {
         val device = cameraDevice
-        if (device == null) {
+        val handler = backgroundHandler
+        if (device == null || handler == null) {
             mainHandler.post { onError("الكاميرا مش مفتوحة") }
             return
         }
 
-        try {
-            captureSession?.close()
-        } catch (_: Exception) {
-        }
-        captureSession = null
+        // Configuring streams is a blocking binder call (can take seconds, or hang, on some phones
+        // in high-speed mode): never do it on the main thread.
+        handler.post {
+            try {
+                try {
+                    captureSession?.close()
+                } catch (_: Exception) {
+                }
+                captureSession = null
 
-        val surfaces = ArrayList<Surface>()
-        surfaces.add(recorderSurface)
-        if (previewSurface != null && previewSurface.isValid) surfaces.add(previewSurface)
+                val surfaces = ArrayList<Surface>()
+                surfaces.add(recorderSurface)
+                if (previewSurface != null && previewSurface.isValid) surfaces.add(previewSurface)
 
-        try {
-            if (config.isHighSpeed) {
-                startHighSpeedSession(device, config, surfaces, onReady, onError)
-            } else {
-                startNormalSession(device, cameraId, config, surfaces, onReady, onError)
+                if (config.isHighSpeed) {
+                    startHighSpeedSession(device, config, surfaces, onReady, onError)
+                } else {
+                    startNormalSession(device, cameraId, config, surfaces, onReady, onError)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "createCaptureSession failed", e)
+                mainHandler.post { onError(e.message ?: "فشل إنشاء جلسة الكاميرا") }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "createCaptureSession failed", e)
-            mainHandler.post { onError(e.message ?: "فشل إنشاء جلسة الكاميرا") }
         }
     }
 

@@ -1,5 +1,6 @@
 package com.example.cam2vault.ui
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
@@ -20,12 +21,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -43,7 +48,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,7 +70,18 @@ fun CameraScreen(
 
     val cameraId = remember { camera2Manager.getBackCameraId() }
     val modes = remember(cameraId) { camera2Manager.queryModes(cameraId) }
-    val slowMo = modes.slowMo
+    // Slow-mo may live on another back camera id than the default one
+    val slowFound = remember(cameraId) { camera2Manager.findSlowMo(cameraId) }
+    val slowMo = slowFound?.second
+    val slowCameraId = slowFound?.first ?: cameraId
+
+    val prefs = remember { context.getSharedPreferences("cam2vault_prefs", Context.MODE_PRIVATE) }
+    var previewEnabled by remember { mutableStateOf(prefs.getBoolean("preview", true)) }
+    var previewHidden by remember { mutableStateOf(false) }
+
+    var lastError by remember { mutableStateOf<String?>(null) }
+    var diagText by remember { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboardManager.current
 
     var selectedId by remember { mutableStateOf(modes.uhd60.id) }
     val selectedConfig = if (slowMo != null && selectedId == slowMo.id) slowMo else modes.uhd60
@@ -99,9 +117,13 @@ fun CameraScreen(
             if (st.isRecording) {
                 s.stopRecording()
             } else if (!st.isStarting) {
-                s.startRecording(selectedConfig, cameraId, orientationMode) { ok, msg ->
+                lastError = null
+                previewHidden = false
+                val camId = if (selectedConfig.isHighSpeed) slowCameraId else cameraId
+                s.startRecording(selectedConfig, camId, orientationMode, previewEnabled) { ok, msg ->
                     if (!ok) {
-                        Toast.makeText(context, "فشل بدء التسجيل: ${msg ?: ""}", Toast.LENGTH_LONG).show()
+                        lastError = msg ?: "فشل بدء التسجيل"
+                        Toast.makeText(context, "فشل بدء التسجيل", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -110,6 +132,28 @@ fun CameraScreen(
     DisposableEffect(Unit) {
         VolumeKeyController.onVolumeKey = { toggleRecording.value() }
         onDispose { VolumeKeyController.onVolumeKey = null }
+    }
+
+    val diag = diagText
+    if (diag != null) {
+        AlertDialog(
+            onDismissRequest = { diagText = null },
+            title = { Text("تشخيص الكاميرا") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(text = diag, fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(diag))
+                    Toast.makeText(context, "اتنسخ", Toast.LENGTH_SHORT).show()
+                }) { Text("نسخ") }
+            },
+            dismissButton = {
+                TextButton(onClick = { diagText = null }) { Text("إغلاق") }
+            }
+        )
     }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
@@ -136,7 +180,7 @@ fun CameraScreen(
                 if (slowMo != null) {
                     ModeCard(
                         title = slowMo.label,
-                        subtitle = "${slowMo.codecName} • ${slowMo.formattedBitrate} • بدون صوت",
+                        subtitle = "${slowMo.codecName} • ${slowMo.formattedBitrate}" + (if (slowMo.withAudio) "" else " • بدون صوت"),
                         selected = selectedConfig.id == slowMo.id,
                         enabled = !busy,
                         modifier = Modifier.weight(1f),
@@ -144,7 +188,7 @@ fun CameraScreen(
                     )
                 } else {
                     ModeCard(
-                        title = "Slow-Mo",
+                        title = "1080p • 120fps",
                         subtitle = "الجهاز مش بيدعمه",
                         selected = false,
                         enabled = false,
@@ -182,15 +226,94 @@ fun CameraScreen(
                         )
                     }
                 }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                    modifier = Modifier.clickable {
+                        diagText = camera2Manager.diagnostics(cameraId)
+                    }
+                ) {
+                    Text(
+                        text = "تشخيص الكاميرا",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
             }
 
-            if (canOverlay) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                    modifier = Modifier.clickable(enabled = !busy) {
+                        previewEnabled = !previewEnabled
+                        prefs.edit().putBoolean("preview", previewEnabled).apply()
+                    }
+                ) {
+                    Text(
+                        text = if (previewEnabled) "المعاينة: شغالة" else "المعاينة: مقفولة",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+                if (recordingState.isRecording && previewEnabled && canOverlay) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.Black.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                        modifier = Modifier.clickable {
+                            previewHidden = !previewHidden
+                            getService()?.setPreviewHidden(previewHidden)
+                        }
+                    ) {
+                        Text(
+                            text = if (previewHidden) "إظهار المعاينة" else "إخفاء المعاينة",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            if (canOverlay && previewEnabled) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "المعاينة: اسحبها بصباع للتحريك • بصباعين أو من الدايرة اللي في الركن للتكبير والتصغير",
                     color = Color(0xFF94A3B8),
                     fontSize = 11.sp
                 )
+            }
+
+            val errorText = lastError
+            if (errorText != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF7F1D1D).copy(alpha = 0.9f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            clipboard.setText(AnnotatedString(errorText))
+                            Toast.makeText(context, "اتنسخ", Toast.LENGTH_SHORT).show()
+                        }
+                ) {
+                    Text(
+                        text = "$errorText\n(اضغط للنسخ)",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
             }
 
             if (recordingState.isRecording) {

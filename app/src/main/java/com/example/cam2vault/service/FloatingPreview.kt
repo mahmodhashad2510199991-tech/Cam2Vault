@@ -47,7 +47,7 @@ class FloatingPreview(private val context: Context) {
     private fun heightFor(longSide: Float): Int =
         if (isPortraitContent) longSide.toInt() else (longSide * 9f / 16f).toInt()
 
-    private fun minLongSide(): Float = dp(110).toFloat()
+    private fun minLongSide(): Float = dp(70).toFloat()
 
     private fun maxLongSide(): Float {
         val dm = context.resources.displayMetrics
@@ -102,13 +102,13 @@ class FloatingPreview(private val context: Context) {
                 shape = GradientDrawable.OVAL
                 setColor(Color.argb(170, 255, 255, 255))
             }
-            val handleSize = dp(26)
+            val handleSize = dp(22)
             val handleLp = FrameLayout.LayoutParams(handleSize, handleSize)
             handleLp.gravity = Gravity.BOTTOM or Gravity.END
             handleLp.setMargins(0, 0, dp(4), dp(4))
             container.addView(handle, handleLp)
 
-            longSidePx = dp(220).toFloat().coerceIn(minLongSide(), maxLongSide())
+            longSidePx = dp(130).toFloat().coerceIn(minLongSide(), maxLongSide())
 
             val lp = WindowManager.LayoutParams(
                 widthFor(longSidePx),
@@ -215,6 +215,25 @@ class FloatingPreview(private val context: Context) {
             texture = null
             params = null
             onSurfaceReady(null)
+        }
+    }
+
+    /**
+     * Makes the preview invisible / visible again without destroying its surface (so the recording is
+     * not affected). While hidden it also lets touches pass through.
+     */
+    fun setHidden(hidden: Boolean) {
+        val view = root ?: return
+        val p = params ?: return
+        view.alpha = if (hidden) 0f else 1f
+        p.flags = if (hidden) {
+            p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            windowManager.updateViewLayout(view, p)
+        } catch (_: Exception) {
         }
     }
 
