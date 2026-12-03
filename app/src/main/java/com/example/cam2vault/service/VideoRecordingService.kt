@@ -282,7 +282,13 @@ class VideoRecordingService : Service() {
         cameraId: String,
         showPreview: Boolean
     ): List<Pair<VideoConfig, Boolean>> {
-        if (!config.isHighSpeed) return listOf(config to showPreview)
+        if (!config.isHighSpeed) {
+            val single = ArrayList<Pair<VideoConfig, Boolean>>()
+            single.add(config to showPreview)
+            // auto aperture is experimental: if the session cannot be created, fall back to the normal AE boost
+            if (config.brightness >= 3) single.add(config.copy(brightness = 2) to showPreview)
+            return single
+        }
         val list = ArrayList<Pair<VideoConfig, Boolean>>()
         list.add(config to showPreview)
         val h264 = if (config.useHevc) {
@@ -369,6 +375,9 @@ class VideoRecordingService : Service() {
             }
         }
         if (ready == null) throw RuntimeException("الكاميرا مردّتش على إعداد ${config.label}")
+
+        // Auto aperture: let the exposure settle before the encoder starts, so the first seconds are not flashing
+        if (config.brightness >= 3 && !config.isHighSpeed) delay(1500)
 
         // 7. Frames are flowing: start the encoder
         blockingCall(6000L, "بدء التسجيل") { recorder.start() }

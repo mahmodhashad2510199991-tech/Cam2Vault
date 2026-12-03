@@ -19,7 +19,7 @@ data class VideoConfig(
     val isHighSpeed: Boolean = false,
     val fpsMin: Int = fps,
     val withAudio: Boolean = true,
-    /** 0 = normal, 1 = bright (+2 EV), 2 = max (max EV + lets the fps drop in the dark when the mode allows it) */
+    /** 0 = normal, 1 = bright (+2 EV), 2 = max (max EV + lets the fps drop in the dark), 3 = auto aperture (manual exposure loop, experimental) */
     val brightness: Int = 0
 ) {
     val resolutionString: String

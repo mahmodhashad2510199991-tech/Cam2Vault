@@ -288,7 +288,7 @@ fun CameraScreen(
                 color = Color.Black.copy(alpha = 0.65f),
                 border = BorderStroke(1.dp, Color(0x55FFFFFF)),
                 modifier = Modifier.clickable(enabled = !busy && !armed) {
-                    brightness = (brightness + 1) % 3
+                    brightness = (brightness + 1) % 4
                     prefs.edit().putInt("brightness", brightness).apply()
                 }
             ) {
@@ -296,6 +296,7 @@ fun CameraScreen(
                     text = when (brightness) {
                         1 -> "سطوع الليل: عالي"
                         2 -> "سطوع الليل: أقصى"
+                        3 -> "سطوع الليل: أوتو بالفتحة (تجريبي)"
                         else -> "سطوع الليل: عادي"
                     },
                     color = Color.White,
@@ -306,7 +307,11 @@ fun CameraScreen(
             if (brightness >= 2) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "الأقصى: الصورة بتنوّر أكتر، وفي الضلمة الفريمات ممكن تقل (مش في سلو موشن السرعة العالية)",
+                    text = if (brightness >= 3) {
+                        "أوتو بالفتحة: التطبيق بيظبط الفتحة والغالق والـ ISO بنفسه والعدسة تفتح وتقفل حسب الإضاءة. لو الجهاز مش بيدعمه بيرجع للأقصى."
+                    } else {
+                        "الأقصى: الصورة بتنوّر أكتر، وفي الضلمة الفريمات ممكن تقل (مش في سلو موشن السرعة العالية)"
+                    },
                     color = Color(0xFF94A3B8),
                     fontSize = 11.sp
                 )
