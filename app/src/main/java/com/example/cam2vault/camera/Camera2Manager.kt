@@ -2,12 +2,9 @@ package com.example.cam2vault.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.ImageFormat
 import android.hardware.camera2.*
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.CamcorderProfile
-import android.media.Image
-import android.media.ImageReader
 import android.media.MediaCodecList
 import android.media.MediaRecorder
 import android.os.Build
@@ -45,8 +42,6 @@ class Camera2Manager(private val context: Context) {
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
-    private var meterReader: ImageReader? = null
-    private var lastMeterAt = 0L
 
     /** Called on the main thread if the camera is taken away while recording (another app, error...). */
     @Volatile
@@ -466,63 +461,45 @@ class Camera2Manager(private val context: Context) {
         onReady: () -> Unit,
         onError: (String) -> Unit
     ) {
-        val characteristics = cameraManager.getCameraCharacteristics(cameraId)
-
-        // Auto aperture ("brightness 3"): needs manual sensor control + a small stream to measure the brightness
-        val auto = if (config.brightness >= 3) createAutoExposure(characteristics, config) else null
-        val sessionSurfaces = ArrayList<Surface>(surfaces)
-        var meter: ImageReader? = null
-        if (auto != null) {
-            meter = createMeterReader(characteristics)
-            if (meter != null) {
-                meterReader = meter
-                sessionSurfaces.add(meter.surface)
-            }
-        }
-        val meterLocal: ImageReader? = meter
-        val autoCtl = if (meterLocal != null) auto else null
-
-        device.createCaptureSession(sessionSurfaces, object : CameraCaptureSession.StateCallback() {
+        device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 captureSession = session
                 try {
-                    if (autoCtl != null && meterLocal != null) {
-                        startManualLoop(device, session, characteristics, config, sessionSurfaces, meterLocal, autoCtl)
-                        Log.i(TAG, "Auto-aperture session ready")
-                    } else {
-                        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-                        for (s in surfaces) builder.addTarget(s)
+                    val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+                    val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                    for (s in surfaces) builder.addTarget(s)
 
+                    // Everything automatic: auto focus, auto exposure, auto white balance
+                    builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                    builder.set(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    )
+
+                    // The camera may lower the frame rate a little in the dark (like the stock camera app)
+                    // so every frame gets more light. In good light it stays at the full fps.
+                    val aeRanges = characteristics
+                        .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                        ?: emptyArray()
+                    val candidates = aeRanges.filter { it.upper == config.fps }
+                    val chosenRange = candidates.filter { it.lower >= 24 }.minByOrNull { it.lower }
+                        ?: candidates.maxByOrNull { it.lower }
+                        ?: Range(config.fps, config.fps)
+                    builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
+
+                    val stabilization = characteristics
+                        .get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    if (stabilization?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
                         builder.set(
-                            CaptureRequest.CONTROL_AF_MODE,
-                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                         )
-
-                        val aeRanges = characteristics
-                            .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                            ?: emptyArray()
-                        val chosenRange = (if (config.brightness >= 2) {
-                            // lets the camera lower the frame rate in the dark so every frame gets more light
-                            aeRanges.filter { it.upper == config.fps }.minByOrNull { it.lower }
-                        } else null)
-                            ?: aeRanges.firstOrNull { it.lower == config.fps && it.upper == config.fps }
-                            ?: aeRanges.filter { it.upper == config.fps }.maxByOrNull { it.lower }
-                            ?: Range(config.fps, config.fps)
-                        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
-                        applyBrightness(builder, characteristics, config.brightness)
-
-                        val stabilization = characteristics
-                            .get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-                        if (stabilization?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
-                            builder.set(
-                                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                            )
-                        }
-
-                        session.setRepeatingRequest(builder.build(), captureCallback, backgroundHandler)
-                        Log.i(TAG, "Normal session ready, fps range=$chosenRange")
                     }
+
+                    session.setRepeatingRequest(builder.build(), captureCallback, backgroundHandler)
+                    Log.i(TAG, "Normal session ready, fps range=$chosenRange")
                     mainHandler.post { onReady() }
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to start repeating request", e)
@@ -535,110 +512,6 @@ class Camera2Manager(private val context: Context) {
                 mainHandler.post { onError("الجهاز مش بيدعم الإعداد ده (${config.label})") }
             }
         }, backgroundHandler)
-    }
-
-    private fun createAutoExposure(ch: CameraCharacteristics, config: VideoConfig): AutoExposure? {
-        val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return null
-        if (!caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) return null
-        val isoRange = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: return null
-        val expRange = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE) ?: return null
-        val apertures = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES) ?: floatArrayOf()
-        val frameSec = 1.0 / config.fps
-        val tMax = minOf(frameSec * 0.95, expRange.upper / 1e9)
-        val tMin = maxOf(expRange.lower / 1e9, 1.0 / 20000.0)
-        if (tMax <= tMin) return null
-        return AutoExposure(apertures, isoRange.lower, minOf(isoRange.upper, MAX_AUTO_ISO), tMin, tMax)
-    }
-
-    /** Small YUV stream used only to measure how bright the picture is. Null if the phone has none. */
-    private fun createMeterReader(ch: CameraCharacteristics): ImageReader? {
-        return try {
-            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
-            val sizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: return null
-            val size = sizes
-                .filter { it.width >= 160 && it.height >= 120 }
-                .minByOrNull { kotlin.math.abs(it.width * it.height - 320 * 240) }
-                ?: return null
-            ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
-        } catch (e: Exception) {
-            Log.e(TAG, "createMeterReader failed: ${e.message}")
-            null
-        }
-    }
-
-    /** Manual exposure loop: measure -> pick aperture / shutter / ISO -> send a new repeating request. */
-    private fun startManualLoop(
-        device: CameraDevice,
-        session: CameraCaptureSession,
-        ch: CameraCharacteristics,
-        config: VideoConfig,
-        targets: List<Surface>,
-        reader: ImageReader,
-        ctl: AutoExposure
-    ) {
-        val frameNs = (1_000_000_000.0 / config.fps).toLong()
-        val hasAperture = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.isNotEmpty() == true
-
-        fun applyParams(p: AutoExposure.Params) {
-            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            for (s in targets) b.addTarget(s)
-            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, p.exposureNs)
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(frameNs, p.exposureNs))
-            if (hasAperture) b.set(CaptureRequest.LENS_APERTURE, p.aperture)
-            session.setRepeatingRequest(b.build(), captureCallback, backgroundHandler)
-        }
-
-        applyParams(ctl.current)
-        lastMeterAt = 0L
-        reader.setOnImageAvailableListener({ r ->
-            val image = try {
-                r.acquireLatestImage()
-            } catch (e: Exception) {
-                null
-            } ?: return@setOnImageAvailableListener
-            try {
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastMeterAt >= METER_INTERVAL_MS) {
-                    lastMeterAt = now
-                    val next = ctl.update(meanLuma(image), now)
-                    if (next != null) applyParams(next)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "auto exposure step failed: ${e.message}")
-            } finally {
-                image.close()
-            }
-        }, backgroundHandler)
-    }
-
-    /** Average brightness of the centre of the picture (0..255). */
-    private fun meanLuma(image: Image): Double {
-        val plane = image.planes[0]
-        val buf = plane.buffer
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
-        val w = image.width
-        val h = image.height
-        var sum = 0L
-        var count = 0
-        var y = h / 5
-        while (y < h * 4 / 5) {
-            var x = w / 5
-            while (x < w * 4 / 5) {
-                val index = y * rowStride + x * pixelStride
-                if (index < buf.limit()) {
-                    sum += (buf.get(index).toInt() and 0xFF)
-                    count++
-                }
-                x += 4
-            }
-            y += 4
-        }
-        return if (count > 0) sum.toDouble() / count else AutoExposure.TARGET_LUMA
     }
 
     @Suppress("DEPRECATION")
@@ -663,19 +536,6 @@ class Camera2Manager(private val context: Context) {
                             CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                             Range(config.fpsMin, config.fps)
                         )
-                        try {
-                            applyBrightness(
-                                builder,
-                                cameraManager.getCameraCharacteristics(cameraId),
-                                config.brightness
-                            )
-                        } catch (e: Exception) {
-                            Log.e(TAG, "applyBrightness failed: ${e.message}")
-                        }
-                        builder.set(
-                            CaptureRequest.CONTROL_AF_MODE,
-                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                        )
                         val requests = highSpeed.createHighSpeedRequestList(builder.build())
                         highSpeed.setRepeatingBurst(requests, captureCallback, backgroundHandler)
                         Log.i(TAG, "High-speed session ready: ${config.fpsMin}-${config.fps}fps")
@@ -695,36 +555,6 @@ class Camera2Manager(private val context: Context) {
         )
     }
 
-    /**
-     * Night brightness. At high fps every frame can only be exposed for 1/fps seconds, so the picture is dark.
-     * A positive exposure compensation makes the auto-exposure raise the sensor gain (brighter, a bit noisier).
-     */
-    private fun applyBrightness(
-        builder: CaptureRequest.Builder,
-        characteristics: CameraCharacteristics,
-        level: Int
-    ) {
-        if (level <= 0) return
-        // Variable-aperture phones (e.g. Mate 50 Pro, f/1.4 - f/4.0): ask for the widest opening.
-        // Camera2 only guarantees this with manual exposure, so some phones ignore it; the live readout shows the truth.
-        val apertures = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
-        if (apertures != null && apertures.size > 1) {
-            val widest = apertures.minOrNull()
-            if (widest != null) builder.set(CaptureRequest.LENS_APERTURE, widest)
-        }
-        val range = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-        val step = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
-        if (range != null && step != null && step.toDouble() > 0.0) {
-            val wanted = if (level >= 2) {
-                range.upper
-            } else {
-                (2.0 / step.toDouble()).roundToInt().coerceIn(range.lower, range.upper)
-            }
-            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, wanted)
-            Log.d(TAG, "AE compensation index=$wanted (range=$range step=$step)")
-        }
-    }
-
     fun stopCaptureSession() {
         try {
             captureSession?.stopRepeating()
@@ -737,16 +567,6 @@ class Camera2Manager(private val context: Context) {
             Log.e(TAG, "Error closing capture session", e)
         }
         captureSession = null
-        closeMeterReader()
-    }
-
-    private fun closeMeterReader() {
-        try {
-            meterReader?.setOnImageAvailableListener(null, null)
-            meterReader?.close()
-        } catch (_: Exception) {
-        }
-        meterReader = null
     }
 
     fun getSensorOrientation(cameraId: String): Int {
@@ -772,7 +592,6 @@ class Camera2Manager(private val context: Context) {
         } catch (_: Exception) {
         }
         captureSession = null
-        closeMeterReader()
         try {
             cameraDevice?.close()
         } catch (_: Exception) {
@@ -788,7 +607,5 @@ class Camera2Manager(private val context: Context) {
 
     companion object {
         const val TAG = "Camera2Manager"
-        private const val METER_INTERVAL_MS = 200L
-        private const val MAX_AUTO_ISO = 6400
     }
 }
