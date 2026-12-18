@@ -282,7 +282,13 @@ class VideoRecordingService : Service() {
         cameraId: String,
         showPreview: Boolean
     ): List<Pair<VideoConfig, Boolean>> {
-        if (!config.isHighSpeed) return listOf(config to showPreview)
+        if (!config.isHighSpeed) {
+            val single = ArrayList<Pair<VideoConfig, Boolean>>()
+            single.add(config to showPreview)
+            // HDR scene mode is not accepted on every phone / resolution: fall back to the normal mode
+            if (config.hdr) single.add(config.copy(hdr = false) to showPreview)
+            return single
+        }
         val list = ArrayList<Pair<VideoConfig, Boolean>>()
         list.add(config to showPreview)
         val h264 = if (config.useHevc) {
@@ -294,7 +300,7 @@ class VideoRecordingService : Service() {
         try {
             val probe = Camera2Manager(applicationContext)
             try {
-                probe.normalSessionSlowMoFallback(cameraId, config)?.let { list.add(it to showPreview) }
+                probe.normalSessionSlowMoFallback(cameraId, config)?.let { list.add(it.copy(hdr = config.hdr) to showPreview) }
             } finally {
                 probe.close()
             }

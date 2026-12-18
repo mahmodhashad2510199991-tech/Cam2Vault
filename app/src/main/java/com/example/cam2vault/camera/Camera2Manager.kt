@@ -3,6 +3,7 @@ package com.example.cam2vault.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.*
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.CamcorderProfile
 import android.media.MediaCodecList
@@ -64,7 +65,9 @@ class Camera2Manager(private val context: Context) {
             val aperture = result.get(CaptureResult.LENS_APERTURE)
             val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            val frameNs = result.get(CaptureResult.SENSOR_FRAME_DURATION)
             val parts = ArrayList<String>()
+            if (frameNs != null && frameNs > 0) parts.add((1_000_000_000.0 / frameNs).roundToInt().toString() + "fps")
             if (aperture != null) parts.add("f/" + String.format(Locale.US, "%.1f", aperture))
             if (exposureNs != null && exposureNs > 0) {
                 parts.add("1/" + (1_000_000_000.0 / exposureNs).roundToInt())
@@ -272,6 +275,9 @@ class Camera2Manager(private val context: Context) {
                 val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
                 val evStep = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
                 sb.appendLine("apertures=[$apertures] ISO=$iso exposure(ns)=$exposure EV=$evRange step=$evStep")
+                val sceneModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)?.joinToString(",") ?: "-"
+                val aeRegions = ch.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE)
+                sb.appendLine("sceneModes=[$sceneModes] (18 = HDR) maxAeRegions=$aeRegions")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     sb.appendLine("physical ids: ${ch.physicalCameraIds.joinToString(",")}")
                 }
@@ -489,6 +495,29 @@ class Camera2Manager(private val context: Context) {
                         ?: Range(config.fps, config.fps)
                     builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
 
+                    // Meter mostly on the middle of the picture, so a bright sky at the edge does not darken everything
+                    val maxAeRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                    val active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                    if (maxAeRegions > 0 && active != null) {
+                        val w = active.width() * 6 / 10
+                        val h = active.height() * 6 / 10
+                        val x = active.left + (active.width() - w) / 2
+                        val y = active.top + (active.height() - h) / 2
+                        builder.set(
+                            CaptureRequest.CONTROL_AE_REGIONS,
+                            arrayOf(MeteringRectangle(x, y, w, h, MeteringRectangle.METERING_WEIGHT_MAX))
+                        )
+                    }
+
+                    // HDR scene mode (bright sky + dark buildings in the same picture) when the camera offers it
+                    if (config.hdr) {
+                        val scenes = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+                        if (scenes?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true) {
+                            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE)
+                            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_HDR)
+                        }
+                    }
+
                     val stabilization = characteristics
                         .get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                     if (stabilization?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
@@ -553,6 +582,16 @@ class Camera2Manager(private val context: Context) {
             },
             backgroundHandler
         )
+    }
+
+    fun supportsHdrScene(cameraId: String): Boolean {
+        return try {
+            cameraManager.getCameraCharacteristics(cameraId)
+                .get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+                ?.contains(CameraMetadata.CONTROL_SCENE_MODE_HDR) == true
+        } catch (e: Exception) {
+            false
+        }
     }
 
     fun stopCaptureSession() {

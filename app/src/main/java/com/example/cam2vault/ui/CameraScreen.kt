@@ -79,6 +79,8 @@ fun CameraScreen(
     val prefs = remember { context.getSharedPreferences("cam2vault_prefs", Context.MODE_PRIVATE) }
     var previewEnabled by remember { mutableStateOf(prefs.getBoolean("preview", true)) }
     var previewHidden by remember { mutableStateOf(false) }
+    val hdrSupported = remember(cameraId) { camera2Manager.supportsHdrScene(cameraId) }
+    var hdrEnabled by remember { mutableStateOf(prefs.getBoolean("hdr", true)) }
 
     var diagText by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -126,7 +128,7 @@ fun CameraScreen(
         } else {
             previewHidden = false
             val camId = if (selectedConfig.isHighSpeed) slowCameraId else cameraId
-            s.arm(selectedConfig, camId, orientationMode, previewEnabled)
+            s.arm(selectedConfig.copy(hdr = hdrEnabled && hdrSupported), camId, orientationMode, previewEnabled)
         }
     }
 
@@ -260,6 +262,24 @@ fun CameraScreen(
                         fontSize = 13.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
+                }
+                if (hdrSupported) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.Black.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                        modifier = Modifier.clickable(enabled = !busy && !armed) {
+                            hdrEnabled = !hdrEnabled
+                            prefs.edit().putBoolean("hdr", hdrEnabled).apply()
+                        }
+                    ) {
+                        Text(
+                            text = if (hdrEnabled) "HDR: شغال" else "HDR: مقفول",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
                 }
                 if (recordingState.isRecording && previewEnabled && canOverlay) {
                     Surface(

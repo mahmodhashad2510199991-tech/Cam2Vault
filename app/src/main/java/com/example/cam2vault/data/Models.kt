@@ -18,7 +18,9 @@ data class VideoConfig(
     val useHevc: Boolean = true,
     val isHighSpeed: Boolean = false,
     val fpsMin: Int = fps,
-    val withAudio: Boolean = true
+    val withAudio: Boolean = true,
+    /** Ask the camera for its HDR scene mode (keeps both a bright sky and a dark building visible) when it has one */
+    val hdr: Boolean = false
 ) {
     val resolutionString: String
         get() = "${resolution.width}x${resolution.height}"
